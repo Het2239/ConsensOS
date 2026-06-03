@@ -114,9 +114,10 @@ static void print_menu(void)
         printf("  5. View blockchain\n");
         printf("  6. Verify transaction by ID\n");
         printf("  7. Lookup wallet by username\n");
-        printf("  8. Logout\n");
+        printf("  8. Verify Merkle inclusion proof\n");
+        printf("  9. Logout\n");
         if (strcmp(logged_role, "miner") == 0)
-            printf("  9. View mempool stats\n");
+            printf("  M. View mempool stats\n");
         if (strcmp(logged_role, "user")  == 0 ||
             strcmp(logged_role, "miner") == 0)
             printf("  F. Faucet (claim %.0f testnet coins)\n", (double)100.0);
@@ -331,6 +332,22 @@ static void do_lookup(void)
     }
 }
 
+static void do_verify_merkle(void)
+{
+    char tx_id[128];
+    printf("Enter tx_id to verify: "); scanf("%127s", tx_id);
+
+    char cmd[256];
+    snprintf(cmd, sizeof(cmd), "VERIFY_MERKLE %s", tx_id);
+    send_cmd(cmd);
+
+    char resp[4096];
+    memset(resp, 0, sizeof(resp));
+    ssize_t n = read(sock_fd, resp, sizeof(resp) - 1);
+    if (n <= 0) { printf("[disconnected]\n"); exit(0); }
+    printf("%s", resp);
+}
+
 /* ══════════════════════════════════════════════════════
    main
    Usage: ./client <server_ip> <port>
@@ -381,6 +398,11 @@ int main(int argc, char *argv[])
                 do_faucet();
             continue;
         }
+        if (choice_str[0] == 'm' || choice_str[0] == 'M') {
+            if (logged_in && strcmp(logged_role, "miner") == 0)
+                do_mempool_stats();
+            continue;
+        }
 
         switch (choice) {
             case 0:
@@ -388,22 +410,19 @@ int main(int argc, char *argv[])
                 recv_print();
                 close(sock_fd);
                 return 0;
-            case 1: do_register();                    break;
-            case 2: do_login();                       break;
-            case 3: if (logged_in) do_submit();       break;
-            case 4: if (logged_in) do_balance();      break;
-            case 5:                do_view_chain();   break;
-            case 6:                do_verify();       break;
-            case 7: if (logged_in) do_lookup();       break;
-            case 8:
+            case 1: do_register();                          break;
+            case 2: do_login();                             break;
+            case 3: if (logged_in) do_submit();             break;
+            case 4: if (logged_in) do_balance();            break;
+            case 5:                do_view_chain();         break;
+            case 6:                do_verify();             break;
+            case 7: if (logged_in) do_lookup();             break;
+            case 8:                do_verify_merkle();      break;
+            case 9:
                 logged_in = 0;
                 memset(logged_role,   0, sizeof(logged_role));
                 memset(logged_wallet, 0, sizeof(logged_wallet));
                 printf("Logged out.\n");
-                break;
-            case 9:
-                if (logged_in && strcmp(logged_role, "miner") == 0)
-                    do_mempool_stats();
                 break;
             default: printf("Invalid choice.\n");
         }

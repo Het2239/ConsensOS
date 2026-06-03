@@ -23,9 +23,14 @@ double ledger_balance(const char *path, const char *wallet_addr);
 /* print entire chain to a file descriptor (e.g. client socket) */
 void ledger_print_chain(const char *path, int fd);
 
-/* cryptographic integrity check: recomputes every block's PoW hash
-   and verifies chain linkage. Writes a human-readable report to out_fd.
-   Returns 0 if valid, -1 if any block is corrupt or chain is broken. */
+/* cryptographic integrity check: recomputes every block's PoW hash,
+   chain linkage, and merkle_root. Writes report to out_fd.
+   Returns 0 if valid, -1 if corrupt. */
 int  ledger_verify_chain(const char *path, int out_fd);
+
+/* find the full block that contains tx_id -- needed for Merkle proof.
+   Returns 0 if found (fills *out_block), -1 if not found. */
+int  ledger_find_block_for_tx(const char *path, const char *tx_id,
+                               Block *out_block);
 
 #endif /* LEDGER_H */

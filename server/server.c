@@ -96,14 +96,12 @@ static int acquire_instance_lock(void)
 
 static void setup_signals(void) { signal(SIGPIPE, SIG_IGN); }
 
-static void state_init(int miner_count, int block_threshold, int difficulty)
+static void state_init(int block_threshold, int difficulty)
 {
     memset(&g_state, 0, sizeof(g_state));
-    g_state.miner_count     = miner_count;
     g_state.block_threshold = block_threshold;
     g_state.active_miner    = -1;
     g_state.difficulty      = difficulty;
-    /* build prefix string e.g. difficulty=2 -> "00" */
     for (int i = 0; i < difficulty; i++)
         g_state.pow_prefix[i] = '0';
     g_state.pow_prefix[difficulty] = '\0';
@@ -113,12 +111,17 @@ static void state_init(int miner_count, int block_threshold, int difficulty)
     mempool_init(&g_state.mempool);
     pthread_mutex_init(&g_state.rr_lock, NULL);
     sem_init(&g_state.race_sem, 0, 0);
-    g_state.miners = calloc(miner_count, sizeof(MinerCtx));
-    for (int i = 0; i < miner_count; i++) {
-        g_state.miners[i].miner_id     = i;
-        g_state.miners[i].total_miners = miner_count;
+
+    /* initialise all miner slots as inactive */
+    for (int i = 0; i < MAX_MINER_SLOTS; i++) {
+        g_state.miners[i].miner_id   = i;
+        g_state.miners[i].active     = 0;
+        g_state.miners[i].should_stop = 0;
+        g_state.miners[i].wallet_addr[0] = '\0';
         sem_init(&g_state.miners[i].sem, 0, 0);
     }
+    pthread_mutex_init(&g_state.miner_slot_lock, NULL);
+
     /* faucet */
     memset(g_state.faucet_log, 0, sizeof(g_state.faucet_log));
     g_state.faucet_log_size = 0;
@@ -165,22 +168,11 @@ static int setup_fifo(void)
 
 static void start_mempool_manager(void)
 {
-    /* pass the pre-opened read fd via a global — manager uses it directly */
     pthread_t tid;
     pthread_create(&tid, NULL, mempool_manager_thread,
                    (void *)(intptr_t)g_fifo_read_fd);
     pthread_detach(tid);
     printf("[server] mempool manager started\n");
-}
-
-static void start_miners(void)
-{
-    for (int i = 0; i < g_state.miner_count; i++) {
-        pthread_t tid;
-        pthread_create(&tid, NULL, miner_thread, &g_state.miners[i]);
-        pthread_detach(tid);
-        printf("[server] miner %d started\n", i);
-    }
 }
 
 static void accept_loop(int server_fd)
@@ -212,20 +204,21 @@ static void accept_loop(int server_fd)
 
 int main(int argc, char *argv[])
 {
-    if (argc < 4 || argc > 5) {
+    if (argc < 3 || argc > 4) {
         fprintf(stderr,
-                "Usage: %s <port> <miners> <block_size> [difficulty]\n"
-                "  difficulty: number of leading zero hex-chars required (default=%d, max=%d)\n",
-                argv[0], DEFAULT_DIFFICULTY, MAX_DIFFICULTY);
+                "Usage: %s <port> <block_size> [difficulty]\n"
+                "  block_size : transactions per block (1-%d)\n"
+                "  difficulty : leading zero hex-chars for PoW (default=%d, max=%d)\n"
+                "  Miners join dynamically when miner users log in.\n",
+                argv[0], MAX_TX_PER_BLOCK, DEFAULT_DIFFICULTY, MAX_DIFFICULTY);
         return 1;
     }
     int port            = atoi(argv[1]);
-    int miner_count     = atoi(argv[2]);
-    int block_threshold = atoi(argv[3]);
-    int difficulty      = (argc == 5) ? atoi(argv[4]) : DEFAULT_DIFFICULTY;
+    int block_threshold = atoi(argv[2]);
+    int difficulty      = (argc == 4) ? atoi(argv[3]) : DEFAULT_DIFFICULTY;
 
-    if (port <= 0 || miner_count <= 0 ||
-        block_threshold <= 0 || block_threshold > MAX_TX_PER_BLOCK) {
+    if (port <= 0 || block_threshold <= 0 ||
+        block_threshold > MAX_TX_PER_BLOCK) {
         fprintf(stderr, "Invalid args. block_size must be 1-%d\n",
                 MAX_TX_PER_BLOCK);
         return 1;
@@ -240,7 +233,7 @@ int main(int argc, char *argv[])
         return 1;
 
     setup_signals();
-    state_init(miner_count, block_threshold, difficulty);
+    state_init(block_threshold, difficulty);
 
     if (ledger_init(g_state.ledger_path) < 0) {
         fprintf(stderr, "[server] failed to init ledger\n"); return 1;
@@ -251,7 +244,9 @@ int main(int argc, char *argv[])
 
     start_mempool_manager();
     usleep(50000);
-    start_miners();
+    /* Miners are started dynamically when miner users log in */
+    printf("[server] ready — miners join on login  block_size=%d  difficulty=%d (prefix=\"%s\")\n",
+           block_threshold, difficulty, g_state.pow_prefix);
 
     int sfd = socket(AF_INET, SOCK_STREAM, 0);
     if (sfd < 0) { perror("socket"); return 1; }
@@ -266,12 +261,10 @@ int main(int argc, char *argv[])
         perror("bind"); return 1;
     }
     if (listen(sfd, 16) < 0) { perror("listen"); return 1; }
-    printf("[server] listening on port %d  miners=%d  block_size=%d  difficulty=%d (prefix=\"%s\")\n",
-           port, miner_count, block_threshold,
-           difficulty, g_state.pow_prefix);
+    printf("[server] listening on port %d  block_size=%d  difficulty=%d (prefix=\"%s\")  max_miners=%d\n",
+           port, block_threshold, difficulty, g_state.pow_prefix, MAX_MINER_SLOTS);
 
     accept_loop(sfd);
     close(sfd);
-    free(g_state.miners);
     return 0;
 }

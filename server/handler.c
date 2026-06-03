@@ -4,6 +4,7 @@
 #include "ledger.h"
 #include "hash.h"
 #include "mempool.h"
+#include "miner.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -76,7 +77,8 @@ static void cmd_register(int fd, const char *args)
     send_line(fd, resp);
 }
 
-static void cmd_login(int fd, const char *args, User *session, int *logged_in)
+static void cmd_login(int fd, const char *args,
+                      User *session, int *logged_in, int *miner_slot)
 {
     char username[64] = {0}, password[64] = {0};
     if (sscanf(args, "%63s %63s", username, password) != 2) {
@@ -91,8 +93,36 @@ static void cmd_login(int fd, const char *args, User *session, int *logged_in)
         return;
     }
 
-    *session    = u;
-    *logged_in  = 1;
+    *session   = u;
+    *logged_in = 1;
+
+    /* If miner role: claim a slot and spawn a miner thread */
+    if (strcmp(u.role, "miner") == 0) {
+        pthread_mutex_lock(&g_state.miner_slot_lock);
+        int slot = -1;
+        for (int i = 0; i < MAX_MINER_SLOTS; i++) {
+            if (!g_state.miners[i].active) { slot = i; break; }
+        }
+        if (slot >= 0) {
+            g_state.miners[slot].active      = 1;
+            g_state.miners[slot].should_stop = 0;
+            strncpy(g_state.miners[slot].wallet_addr,
+                    u.wallet_addr, WALLET_LEN - 1);
+            *miner_slot = slot;
+        }
+        pthread_mutex_unlock(&g_state.miner_slot_lock);
+
+        if (slot >= 0) {
+            pthread_create(&g_state.miners[slot].tid, NULL,
+                           miner_thread, &g_state.miners[slot]);
+            pthread_detach(g_state.miners[slot].tid);
+            printf("[handler] miner user '%s' → slot %d  wallet=%.16s\n",
+                   u.username, slot, u.wallet_addr);
+        } else {
+            printf("[handler] WARNING: no free miner slots for '%s'\n",
+                   u.username);
+        }
+    }
 
     char resp[256];
     snprintf(resp, sizeof(resp), "OK logged in  role=%s  wallet=%s\n",
@@ -358,8 +388,96 @@ static void cmd_faucet(int fd, const User *u)
 }
 
 /* ══════════════════════════════════════════════════════
-   Handler thread
+   VERIFY_MERKLE <tx_id>
+   Finds the block containing tx_id, rebuilds the Merkle
+   tree, and prints the inclusion proof path.
    ══════════════════════════════════════════════════════ */
+static void cmd_verify_merkle(int fd, const char *args)
+{
+    char tx_id[HASH_LEN] = {0};
+    if (sscanf(args, "%64s", tx_id) != 1) {
+        send_line(fd, "ERR usage: VERIFY_MERKLE <tx_id>\n");
+        return;
+    }
+
+    Block b;
+    memset(&b, 0, sizeof(b));
+    if (ledger_find_block_for_tx(g_state.ledger_path, tx_id, &b) < 0) {
+        send_line(fd, "ERR transaction not found in ledger\n");
+        return;
+    }
+
+    /* Find the leaf index */
+    int leaf_idx = -1;
+    for (int i = 0; i < b.tx_count; i++) {
+        if (strcmp(b.txs[i].tx_id, tx_id) == 0) {
+            leaf_idx = i;
+            break;
+        }
+    }
+    if (leaf_idx < 0) {
+        send_line(fd, "ERR internal: tx found in block but index lost\n");
+        return;
+    }
+
+    MerkleProof proof;
+    if (build_merkle_proof(b.txs, b.tx_count, leaf_idx, &proof) < 0) {
+        send_line(fd, "ERR failed to build Merkle proof\n");
+        return;
+    }
+
+    /* Verify proof root matches stored merkle_root */
+    int valid = (strcmp(proof.computed_root, b.merkle_root) == 0);
+
+    char resp[2048];
+    int  off = 0;
+
+    off += snprintf(resp + off, sizeof(resp) - off,
+        "OK tx verified via Merkle proof\n"
+        "  Block      : #%d\n"
+        "  tx_id      : %s\n"
+        "  Leaf hash  : %s\n"
+        "  Proof path :\n",
+        b.index, tx_id, proof.leaf_hash);
+
+    char running[HASH_LEN];
+    strncpy(running, proof.leaf_hash, HASH_LEN - 1);
+
+    for (int i = 0; i < proof.depth; i++) {
+        MerkleProofStep *s = &proof.steps[i];
+        char parent[HASH_LEN];
+        char combined[256];
+
+        if (s->direction == MERKLE_LEFT) {
+            /* current node is LEFT child */
+            snprintf(combined, sizeof(combined),
+                     "merkle_pair:%s:%s", running, s->sibling);
+        } else {
+            /* current node is RIGHT child */
+            snprintf(combined, sizeof(combined),
+                     "merkle_pair:%s:%s", s->sibling, running);
+        }
+        /* Recompute parent using same hash_string */
+        hash_string(combined, parent);
+
+        off += snprintf(resp + off, sizeof(resp) - off,
+            "    [%s] sibling=%.16s...  parent=%.16s...\n",
+            s->direction == MERKLE_LEFT ? "L→R" : "R→L",
+            s->sibling, parent);
+
+        strncpy(running, parent, HASH_LEN - 1);
+    }
+
+    off += snprintf(resp + off, sizeof(resp) - off,
+        "  Stored root: %.32s\n"
+        "  Computed   : %.32s\n"
+        "  Result     : %s\n",
+        b.merkle_root, proof.computed_root,
+        valid ? "VALID ✓" : "INVALID ✗");
+
+    send_line(fd, resp);
+}
+
 
 void *handler_thread(void *arg)
 {
@@ -369,11 +487,12 @@ void *handler_thread(void *arg)
 
     User session;
     memset(&session, 0, sizeof(session));
-    int logged_in = 0;
+    int logged_in  = 0;
+    int miner_slot = -1;   /* slot claimed if this user is a miner */
 
     send_line(fd, "WELCOME blockchain-sim  commands: REGISTER LOGIN "
-                  "VIEW_CHAIN VERIFY VERIFY_CHAIN SUBMIT BALANCE "
-                  "LOOKUP FAUCET MEMPOOL_STATS QUIT\n");
+                  "VIEW_CHAIN VERIFY VERIFY_CHAIN VERIFY_MERKLE "
+                  "SUBMIT BALANCE LOOKUP FAUCET MEMPOOL_STATS QUIT\n");
 
     char line[RBUF];
     while (read_line(fd, line, sizeof(line)) >= 0) {
@@ -386,7 +505,7 @@ void *handler_thread(void *arg)
             cmd_register(fd, args);
 
         else if (strcmp(cmd, "LOGIN") == 0)
-            cmd_login(fd, args, &session, &logged_in);
+            cmd_login(fd, args, &session, &logged_in, &miner_slot);
 
         else if (strcmp(cmd, "QUIT") == 0) {
             send_line(fd, "OK bye\n");
@@ -405,11 +524,13 @@ void *handler_thread(void *arg)
             cmd_lookup(fd, args);
 
         else if (strcmp(cmd, "VERIFY_CHAIN") == 0) {
-            /* cryptographic end-to-end chain verification -- public */
             dprintf(fd, "OK verifying chain...\n");
             ledger_verify_chain(g_state.ledger_path, fd);
             dprintf(fd, "END\n");
         }
+
+        else if (strcmp(cmd, "VERIFY_MERKLE") == 0)
+            cmd_verify_merkle(fd, args);
 
         /* ── commands below require login ────────────────────────── */
         else if (!logged_in) {
@@ -434,8 +555,15 @@ void *handler_thread(void *arg)
 
     close(fd);
 
-    /* purge any pending notifications for this fd so the miner
-       doesn't try to write to a now-closed socket               */
+    /* If this was a miner, signal their thread to stop */
+    if (miner_slot >= 0) {
+        printf("[handler] miner slot %d released (user disconnected)\n", miner_slot);
+        g_state.miners[miner_slot].should_stop = 1;
+        /* Bump race_sem once so the thread can unblock from sem_timedwait */
+        sem_post(&g_state.race_sem);
+    }
+
+    /* Purge any pending notifications for this fd */
     pthread_mutex_lock(&g_state.tx_notif_lock);
     for (int i = 0; i < MAX_TX_NOTIFS; i++)
         if (g_state.tx_notifs[i].client_fd == fd)

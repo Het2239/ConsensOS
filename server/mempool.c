@@ -20,14 +20,26 @@ int mempool_push(Mempool *mp, const Transaction *tx)
         pthread_mutex_unlock(&mp->lock);
         return -1;
     }
-    int was_empty = (mp->size == 0);
     mp->queue[mp->tail] = *tx;
     mp->tail = (mp->tail + 1) % MEMPOOL_MAX;
     mp->size++;
     pthread_cond_signal(&mp->cond);
     pthread_mutex_unlock(&mp->lock);
-    if (was_empty)
+
+    /* Wake ALL active miner threads so they genuinely race.
+       Count active miners under miner_slot_lock, then post that many times. */
+    pthread_mutex_lock(&g_state.miner_slot_lock);
+    int n_active = 0;
+    for (int i = 0; i < MAX_MINER_SLOTS; i++)
+        if (g_state.miners[i].active)
+            n_active++;
+    pthread_mutex_unlock(&g_state.miner_slot_lock);
+
+    /* Always post at least once so a future miner can pick up work */
+    if (n_active == 0) n_active = 1;
+    for (int i = 0; i < n_active; i++)
         sem_post(&g_state.race_sem);
+
     return 0;
 }
 

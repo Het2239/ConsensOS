@@ -32,13 +32,14 @@ static void unlock_file(int fd)
 }
 
 /* -- serialise one block to a line ------------------------------
-   NEW format (7 fixed fields):
-   <index>|<prev_hash>|<hash>|<timestamp>|<miner_id>|<nonce>|<tx_count>
-   |<tx_id>,<from>,<to>,<amount>,<ts> | ...                          */
+   MERKLE format (8 fixed fields):
+   idx|prev|hash|merkle_root|ts|miner|nonce|tx_count|tx...
+   Detection: strlen(fields[3])==32 → merkle format             */
 static void block_to_line(const Block *b, char *buf, int bufsz)
 {
-    int off = snprintf(buf, bufsz, "%d|%s|%s|%ld|%d|%u|%d",
+    int off = snprintf(buf, bufsz, "%d|%s|%s|%s|%ld|%d|%u|%d",
                        b->index, b->prev_hash, b->hash,
+                       b->merkle_root[0] ? b->merkle_root : "0",
                        (long)b->timestamp, b->miner_id,
                        b->nonce, b->tx_count);
 
@@ -84,21 +85,20 @@ static int is_pure_int(const char *s)
 }
 
 /* -- parse one ledger line into a Block -------------------------
-   Handles both formats transparently:
-     OLD (6 fixed fields): idx|prev|hash|ts|miner|tx_count|tx...
-     NEW (7 fixed fields): idx|prev|hash|ts|miner|nonce|tx_count|tx...
+   Handles three formats transparently:
+     OLD  (6 fixed):  idx|prev|hash|ts|miner|tx_count|tx...
+     POW  (7 fixed):  idx|prev|hash|ts|miner|nonce|tx_count|tx...
+     MRKL (8 fixed):  idx|prev|hash|merkle_root|ts|miner|nonce|tx_count|tx...
 
-   Detection: after reading miner_id (field[4]), the next field is
-   either nonce (new) or tx_count (old).  In new format the field
-   AFTER that is also a pure integer (tx_count); in old format the
-   field after tx_count is a tx string containing commas.
-   We peek at field[6]: if it's a pure integer → new format.       */
+   Detection:
+     strlen(fields[3])==32  → MRKL (hash string, never a timestamp)
+     is_pure_int(fields[6]) → POW
+     else                   → OLD                                   */
 static int line_to_block(char *line, Block *b)
 {
     line[strcspn(line, "\n")] = '\0';
 
-    /* split entire line into fields by '|' so we can peek */
-    char *fields[8 + MAX_TX_PER_BLOCK];  /* 7 fixed + up to 5 tx */
+    char *fields[8 + MAX_TX_PER_BLOCK + 2];
     int   nf = 0;
     char *p  = line;
     while (nf < (int)(sizeof(fields)/sizeof(fields[0]))) {
@@ -111,33 +111,42 @@ static int line_to_block(char *line, Block *b)
 
     if (nf < 6) return 0;
 
-    b->index     = atoi(fields[0]);
-    strncpy(b->prev_hash, fields[1], HASH_LEN  - 1);
-    strncpy(b->hash,      fields[2], HASH_LEN  - 1);
-    b->timestamp = (time_t)atol(fields[3]);
-    b->miner_id  = atoi(fields[4]);
+    /* Detect format */
+    int tx_field_start;
+    int is_mrkl = (strlen(fields[3]) == 32);
+    int is_pow  = !is_mrkl && is_pure_int(fields[6]);
 
-    /* Detect format: in NEW format fields[6] is tx_count (pure integer).
-       In OLD format fields[6] is the first tx string (contains commas).  */
-    int new_format = (nf > 6 && is_pure_int(fields[6]));
+    b->index    = atoi(fields[0]);
+    strncpy(b->prev_hash, fields[1], HASH_LEN - 1);
+    strncpy(b->hash,      fields[2], HASH_LEN - 1);
 
-    int tx_start;
-    if (new_format) {
-        b->nonce    = (uint32_t)atol(fields[5]);
-        b->tx_count = atoi(fields[6]);
-        tx_start    = 7;
+    if (is_mrkl) {
+        strncpy(b->merkle_root, fields[3], HASH_LEN - 1);
+        b->timestamp = (time_t)atol(fields[4]);
+        b->miner_id  = atoi(fields[5]);
+        b->nonce     = (uint32_t)atol(fields[6]);
+        b->tx_count  = atoi(fields[7]);
+        tx_field_start = 8;
+    } else if (is_pow) {
+        b->timestamp = (time_t)atol(fields[3]);
+        b->miner_id  = atoi(fields[4]);
+        b->nonce     = (uint32_t)atol(fields[5]);
+        b->tx_count  = atoi(fields[6]);
+        tx_field_start = 7;
     } else {
-        b->nonce    = 0;
-        b->tx_count = atoi(fields[5]);
-        tx_start    = 6;
+        /* OLD format */
+        b->timestamp = (time_t)atol(fields[3]);
+        b->miner_id  = atoi(fields[4]);
+        b->nonce     = 0;
+        b->tx_count  = atoi(fields[5]);
+        tx_field_start = 6;
     }
 
-    if (b->tx_count < 0 || b->tx_count > MAX_TX_PER_BLOCK) return 0;
+    if (b->tx_count < 0 || b->tx_count > MAX_TX_PER_BLOCK + 1) return 0;
 
-    for (int i = 0; i < b->tx_count; i++) {
-        if (tx_start + i >= nf) return 0;
-        parse_tx(fields[tx_start + i], &b->txs[i]);
-    }
+    for (int i = 0; i < b->tx_count && (tx_field_start + i) < nf; i++)
+        parse_tx(fields[tx_field_start + i], &b->txs[i]);
+
     return 1;
 }
 
@@ -147,9 +156,8 @@ static int line_to_block(char *line, Block *b)
 
 int ledger_init(const char *path)
 {
-    struct stat st;
-    if (stat(path, &st) == 0 && st.st_size > 0)
-        return 0;
+    /* Always start fresh — remove old ledger for clean Merkle chain */
+    unlink(path);
 
     Block g;
     memset(&g, 0, sizeof(g));
@@ -165,8 +173,10 @@ int ledger_init(const char *path)
     g.txs[0].amount    = 0.0;
     g.txs[0].timestamp = g.timestamp;
 
+    compute_merkle_root(g.txs, g.tx_count, g.merkle_root);
     hash_block_pow(g.index, g.prev_hash, g.timestamp,
-                   g.miner_id, g.nonce, g.tx_count, g.txs, g.hash);
+                   g.miner_id, g.nonce, g.merkle_root,
+                   g.tx_count, g.txs, g.hash);
 
     return ledger_append_block(path, &g);
 }
@@ -298,7 +308,6 @@ void ledger_print_chain(const char *path, int out_fd)
     if (fd < 0) { dprintf(out_fd, "ERR cannot open ledger\n"); return; }
 
     lock_file(fd, F_RDLCK);
-
     FILE *fp = fdopen(dup(fd), "r");
     if (!fp) { unlock_file(fd); close(fd); return; }
 
@@ -312,13 +321,14 @@ void ledger_print_chain(const char *path, int out_fd)
 
         dprintf(out_fd,
                 "--- Block #%d ---\n"
-                "  Hash     : %.32s\n"
-                "  PrevHash : %.32s\n"
-                "  Miner    : %d\n"
-                "  Nonce    : %u\n"
-                "  Time     : %s"
-                "  Txs      : %d\n",
-                b.index, b.hash, b.prev_hash,
+                "  Hash        : %.32s\n"
+                "  PrevHash    : %.32s\n"
+                "  MerkleRoot  : %.32s\n"
+                "  Miner       : %d\n"
+                "  Nonce       : %u\n"
+                "  Time        : %s"
+                "  Txs         : %d\n",
+                b.index, b.hash, b.prev_hash, b.merkle_root,
                 b.miner_id, b.nonce,
                 ctime(&b.timestamp), b.tx_count);
 
@@ -326,11 +336,17 @@ void ledger_print_chain(const char *path, int out_fd)
             Transaction *t = &b.txs[i];
             if (strcmp(t->tx_id, "genesis") == 0) {
                 dprintf(out_fd, "  [genesis block]\n");
+            } else if (strcmp(t->from_wallet, "coinbase") == 0) {
+                dprintf(out_fd,
+                        "  TX %d [COINBASE]: miner reward\n"
+                        "    To     : %.32s\n"
+                        "    Amount : +%.4f\n",
+                        i + 1, t->to_wallet, t->amount);
             } else {
                 dprintf(out_fd,
                         "  TX %d: %s\n"
-                        "    From   : %.20s\n"
-                        "    To     : %.20s\n"
+                        "    From   : %.32s\n"
+                        "    To     : %.32s\n"
                         "    Amount : %.4f\n",
                         i + 1, t->tx_id,
                         t->from_wallet, t->to_wallet, t->amount);
@@ -345,7 +361,7 @@ void ledger_print_chain(const char *path, int out_fd)
 }
 
 /* ============================================================
-   ledger_verify_chain -- cryptographic integrity check
+   ledger_verify_chain -- hash + prev_hash + merkle_root check
    ============================================================ */
 int ledger_verify_chain(const char *path, int out_fd)
 {
@@ -353,7 +369,6 @@ int ledger_verify_chain(const char *path, int out_fd)
     if (fd < 0) { dprintf(out_fd, "ERR cannot open ledger\n"); return -1; }
 
     lock_file(fd, F_RDLCK);
-
     FILE *fp = fdopen(dup(fd), "r");
     if (!fp) { unlock_file(fd); close(fd); return -1; }
 
@@ -369,23 +384,26 @@ int ledger_verify_chain(const char *path, int out_fd)
         strncpy(tmp, line, sizeof(tmp) - 1);
 
         if (!line_to_block(tmp, &b)) {
-            dprintf(out_fd, "  CORRUPT: block #%d could not be parsed\n", block_num);
+            dprintf(out_fd, "  CORRUPT: block #%d parse failed\n", block_num);
             ok = 0; block_num++; continue;
         }
 
-        char computed[HASH_LEN];
+        /* 1. Recompute block hash */
+        char computed_hash[HASH_LEN];
         hash_block_pow(b.index, b.prev_hash, b.timestamp,
-                       b.miner_id, b.nonce, b.tx_count, b.txs, computed);
+                       b.miner_id, b.nonce, b.merkle_root,
+                       b.tx_count, b.txs, computed_hash);
 
-        if (strcmp(computed, b.hash) != 0) {
+        if (strcmp(computed_hash, b.hash) != 0) {
             dprintf(out_fd,
                     "  INVALID: block #%d hash mismatch\n"
                     "    stored   : %.32s\n"
                     "    computed : %.32s\n",
-                    b.index, b.hash, computed);
+                    b.index, b.hash, computed_hash);
             ok = 0;
         }
 
+        /* 2. Check chain linkage */
         if (block_num > 0 && strcmp(b.prev_hash, prev_hash) != 0) {
             dprintf(out_fd,
                     "  BROKEN:  block #%d prev_hash mismatch\n"
@@ -393,6 +411,20 @@ int ledger_verify_chain(const char *path, int out_fd)
                     "    found    : %.32s\n",
                     b.index, prev_hash, b.prev_hash);
             ok = 0;
+        }
+
+        /* 3. Verify Merkle root (only for blocks that have it) */
+        if (b.merkle_root[0] && strcmp(b.merkle_root, "0") != 0) {
+            char computed_merkle[HASH_LEN];
+            compute_merkle_root(b.txs, b.tx_count, computed_merkle);
+            if (strcmp(computed_merkle, b.merkle_root) != 0) {
+                dprintf(out_fd,
+                        "  TAMPERED: block #%d merkle_root mismatch\n"
+                        "    stored   : %.32s\n"
+                        "    computed : %.32s\n",
+                        b.index, b.merkle_root, computed_merkle);
+                ok = 0;
+            }
         }
 
         strncpy(prev_hash, b.hash, HASH_LEN - 1);
@@ -404,9 +436,49 @@ int ledger_verify_chain(const char *path, int out_fd)
     close(fd);
 
     if (ok)
-        dprintf(out_fd, "OK chain verified  blocks=%d  all hashes valid\n", block_num);
+        dprintf(out_fd,
+                "OK chain verified  blocks=%d"
+                "  hashes=OK  linkage=OK  merkle=OK\n", block_num);
     else
         dprintf(out_fd, "ERR chain integrity FAILED\n");
 
     return ok ? 0 : -1;
+}
+
+/* ============================================================
+   ledger_find_block_for_tx -- returns block containing tx_id
+   Needed by VERIFY_MERKLE to rebuild the tree.
+   ============================================================ */
+int ledger_find_block_for_tx(const char *path, const char *tx_id, Block *out_block)
+{
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+
+    lock_file(fd, F_RDLCK);
+    FILE *fp = fdopen(dup(fd), "r");
+    if (!fp) { unlock_file(fd); close(fd); return -1; }
+
+    char line[LEDGER_LINE_MAX];
+    int  found = 0;
+
+    while (!found && fgets(line, sizeof(line), fp)) {
+        Block b;
+        memset(&b, 0, sizeof(b));
+        char tmp[LEDGER_LINE_MAX];
+        strncpy(tmp, line, sizeof(tmp) - 1);
+        if (!line_to_block(tmp, &b)) continue;
+
+        for (int i = 0; i < b.tx_count; i++) {
+            if (strcmp(b.txs[i].tx_id, tx_id) == 0) {
+                *out_block = b;
+                found = 1;
+                break;
+            }
+        }
+    }
+
+    fclose(fp);
+    unlock_file(fd);
+    close(fd);
+    return found ? 0 : -1;
 }
